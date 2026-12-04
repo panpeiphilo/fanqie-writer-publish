@@ -43,6 +43,23 @@
 
 草稿箱列表列序不同：`章名 | 字数 | 时间（相对，如「20秒前」）`。
 
+### ⚠️ 章节管理页**始终带卷筛选**
+
+列表上方有一个卷下拉（`.serial-select`，文案形如 `第四卷：合伙人`），**默认停在上次看的那一卷**。
+只读当前列表会把别的卷的章判成「后台没有」——状态预检会失真、上传会重复建稿。
+
+```js
+// 卷下拉
+[...document.querySelectorAll('.serial-select, .byte-select')]
+  .find(e => /卷/.test((e.innerText||'').trim()) && e.getBoundingClientRect().width > 40)
+// 展开后选项：.byte-select-option（只有已落库的卷，没有「全部」）
+```
+
+正确做法：读出所有选项 → 逐个切换 → 每个卷内翻完所有页。`chapter_states()` 已实现。
+
+**分页器在首屏之外**（y≈1340，窗口高 1000）：必须先 `scrollIntoView({block:'center'})`
+再派发鼠标事件，否则点不到。分页 DOM 是 `.arco-pagination`。
+
 ## 3. 编辑页
 
 URL 形如 `/main/writer/{bookId}/publish/{draftId}?enter_from=newdraft`。
@@ -134,8 +151,27 @@ el.querySelectorAll('p').length          // 应等于 paras.length
 
 - 抓草稿箱必须按**表头含「修改时间」**定位表格，不能直接取 `document.querySelectorAll('table tr')`（会混进章节管理表的行）
 - 进草稿箱前要先点「草稿箱」tab（`.arco-tabs-header-title`），切完等 4-5 秒表格才刷新
-- 行内 `<a>` 是**预览**链接：`/main/writer/preview/{bookId}&{chapterId}`（`target=_blank`）
-  → 要进编辑页得自己拼：`/main/writer/{bookId}/publish/{chapterId}?enter_from=newdraft`
+- 行内有两类链接，**要分清**：
+  - 预览：`/main/writer/preview/{bookId}&{chapterId}`（`target=_blank`）——第一个数字是 bookId
+  - 编辑：`/main/writer/{bookId}/publish/{chapterId}/?enter_from=modifydraft` ← **改草稿走这个**
+
+  ⚠️ **不要自己拼 `?enter_from=newdraft` 去「编辑」已有草稿**：那是「新建草稿」入口，
+  实测会凭空建出一篇新草稿（还会把 profile 里自动保存的旧内容带出来）。
+  2026-12 实测：用它打开第 197 章的 cid，平台多出一篇「第198章 名单」草稿。
+  正确做法是直接取行内那个 `enter_from=modifydraft` 的 href。
+- **必须翻页**：每页 15 条，超过 15 篇后新章在第 2 页。只读当前页会判「后台没有」→ 重复上传。
+  分页器 `.arco-pagination` 与表格分属两个 DOM，用「离该表最近的那个分页器」定位：
+
+```js
+const bottom = table.getBoundingClientRect().bottom;
+const pg = [...document.querySelectorAll('.arco-pagination')]
+  .map(p => ({p, d: Math.abs(p.getBoundingClientRect().top - bottom)}))
+  .filter(o => o.d < 400).sort((a,b) => a.d - b.d)[0].p;
+// 在 pg 里找 innerText === String(page) 的 li/span，派发 click_at
+```
+
+- **草稿箱的「字数」列不可信**：实测同一批里有的比本地净字多 200-600，有的完全相等，
+  还有提交后长时间不刷新的。判断正文好坏只能进编辑页读 `.ProseMirror.innerText`。
 
 ## 7. 章号 / 标题：受控 input，只能用原生 setter
 
@@ -149,15 +185,28 @@ el.querySelectorAll('p').length          // 应等于 paras.length
 **不要用「点击 + Ctrl+A + insertText」** —— headless 下焦点会丢失，章号框填不进去，
 结果存成「第 章 幕末·双邀」这种残废标题（实践中最常见的翻车点）。
 
-正确写法：
+正确写法（**必须清 `_valueTracker`，否则存成「未命名草稿」**）：
 
 ```js
 const e = /* 目标 input */;
 const s = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+const tr = e._valueTracker;
+if (tr) tr.setValue('');          // 关键：不清缓存，React 会跳过 onChange，state 始终为空
+e.focus();
 s.call(e, '148');
 e.dispatchEvent(new Event('input',  {bubbles: true}));
 e.dispatchEvent(new Event('change', {bubbles: true}));
+e.dispatchEvent(new Event('blur',   {bubbles: true}));
 e.value   // 回读，必须等于写入值
+```
+
+**注意：`e.value` 回读正确 ≠ 成功。** 这正是最容易骗人的地方——DOM 改了、React state 没改，
+存出来就是「未命名草稿」。唯一可信的成功判据是**存完之后草稿箱里那行的名字**。
+
+新建草稿页填不进去时，**打开已有草稿的编辑页可以改**（差异在页面类型，不在写法）：
+
+```bash
+python scripts/verify_draft.py --book-id X --num 150 --fix-title "标题"
 ```
 
 两框的定位表达式（页面无 id，class 是编译生成的）：

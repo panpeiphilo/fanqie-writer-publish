@@ -153,7 +153,17 @@ class CDP:
         return r.get('result', {}).get('value')
 
     def goto(self, url, settle=3.0, wait_js=None, timeout=60):
-        self.call('Page.navigate', url=url)
+        """导航并等就绪。
+
+        注意：番茄后台是 SPA，跳转瞬间 `Runtime.evaluate` 可能被 unload 打断
+        （`ConnectionAbortedError 10053`）。所以先静置 3 秒再做第一次求值，
+        且 readyState 求值本身也容错。socket 真断了用 `revive()` 重连。
+        """
+        try:
+            self.call('Page.navigate', url=url)
+        except Exception:
+            pass
+        time.sleep(3.0)
         t0 = time.time()
         while time.time() - t0 < timeout:
             time.sleep(1.0)
@@ -236,18 +246,25 @@ def list_pages(port=PORT):
 
 
 def connect(port=PORT, want=None, timeout=30):
-    """连到某个标签页。want 为 URL 片段，命中即返回；否则取第一个 page。"""
+    """连到某个标签页。want 为 URL 片段，命中即优先；连不上的 target 跳过。"""
     t0 = time.time()
+    last = None
     while time.time() - t0 < timeout:
-        pages = list_pages(port)
+        try:
+            pages = list_pages(port)
+        except Exception:
+            pages = []
+        order = pages
         if want:
-            for t in pages:
-                if want in t.get('url', ''):
-                    return _open(t)
-        if pages:
-            return _open(pages[0])
+            order = [t for t in pages if want in t.get('url', '')] + pages
+        for t in order:
+            try:
+                return _open(t)
+            except Exception as e:      # target 已死 / 正在关闭
+                last = e
+                continue
         time.sleep(1.0)
-    raise SystemExit('没有可用的标签页')
+    raise SystemExit('没有可用的标签页（%s）' % last)
 
 
 def _open(target):
@@ -255,6 +272,49 @@ def _open(target):
     c.call('Runtime.enable')
     c.call('Page.enable')
     return c
+
+
+def revive(cdp, want=None, timeout=25, url=None):
+    """确认连接还活着；断了就重连到 URL 含 want 的标签页。
+
+    页面跳转（管理页 → 编辑页）会 unload，旧 WebSocket 可能被系统中止
+    （WinError 10053）。这种情况下不能重建浏览器，只能重连同一个 target。
+    若等不到 want 对应的页面且给了 url，会在当前页重新导航一次（SPA 有时吞掉跳转）。
+    """
+    try:
+        if cdp is not None and cdp.js('1+1') == 2:
+            return cdp
+    except Exception:
+        pass
+    t0 = time.time()
+    last = None
+    renav = False
+    while time.time() - t0 < timeout:
+        try:
+            pages = list_pages()
+        except Exception:
+            pages = []
+        hit = [t for t in pages if want and want in t.get('url', '')]
+        if hit:
+            try:
+                return _open(hit[0])
+            except Exception as e:
+                last = e
+        elif pages:
+            if url and not renav:
+                try:
+                    c = _open(pages[0])
+                    c.call('Page.navigate', url=url)
+                    renav = True
+                except Exception as e:
+                    last = e
+            else:
+                try:
+                    return _open(pages[0])
+                except Exception as e:
+                    last = e
+        time.sleep(1.0)
+    raise SystemExit('连接断开且无法重连（want=%r, %s）' % (want, last))
 
 
 def close_browser(cdp=None):
@@ -269,6 +329,23 @@ def close_browser(cdp=None):
         urllib.request.urlopen('http://127.0.0.1:%d/json/close' % PORT, timeout=2)
     except Exception:
         pass
+
+
+def boot(headless=True, port=PORT):
+    """起浏览器并连上。端口上残留的实例若已坏（target 都连不上），全部关掉重起。"""
+    launch(headless=headless, port=port)
+    try:
+        return connect(port=port)
+    except SystemExit:
+        try:
+            for t in list_pages(port):
+                urllib.request.urlopen('http://127.0.0.1:%d/json/close/%s'
+                                       % (port, t['id']), timeout=2).read()
+        except Exception:
+            pass
+        time.sleep(2.0)
+        launch(headless=headless, port=port)
+        return connect(port=port)
 
 
 if __name__ == '__main__':

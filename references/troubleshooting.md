@@ -180,7 +180,7 @@ python scripts/fanqie_volume.py --book-id <bookId> --list
 **原因**：Chrome 用的 profile 不是你登录过的那个。登录态（Cookies）是按
 `--user-data-dir` 隔离的，换了目录就等于换了个没登录的浏览器。
 典型场景：默认在 `~/.fanqie-profile`，而你当初是在书稿目录旁边
-（比如 `D:/Data/WorkBuddy/.fanqie-profile`）扫的码。
+（比如 `~/.fanqie-profile`）扫的码。
 
 **排查**（一条命令看清最终用的是哪个目录、从哪来的）：
 
@@ -189,8 +189,8 @@ python scripts/fanqie_config.py
 ```
 
 ```
-profile   : D:/Data/WorkBuddy/.fanqie-profile        [config.json]
-✅ profile 可用：D:/Data/WorkBuddy/.fanqie-profile
+profile   : ~/.fanqie-profile        [config.json]
+✅ profile 可用：~/.fanqie-profile
 ```
 
 - 来源列显示 `[config.json]` / `[环境变量 FANQIE_PROFILE]` / `[自动发现（含登录态）]` / `[默认]`
@@ -204,7 +204,7 @@ cp config.example.json config.json
 #    改 config.json 里的 "profile" 为真正有登录态的那个目录
 
 # 2) 环境变量（临时）
-FANQIE_PROFILE="D:/Data/WorkBuddy/.fanqie-profile" python scripts/fanqie_volume.py --list
+FANQIE_PROFILE="~/.fanqie-profile" python scripts/fanqie_volume.py --list
 
 # 3) 重新登录到这个 profile
 python scripts/fanqie_upload_cdp.py --from 1 --to 1 --dir ./ch --headed
@@ -218,3 +218,161 @@ python scripts/fanqie_upload_cdp.py --from 1 --to 1 --dir ./ch --headed
 
 > 判断「有没有登录态」的口径：profile 目录下存在
 > `Default/Network/Cookies`（新版 Chrome）或 `Default/Cookies`（旧版）。
+
+---
+
+# 2026-12 新增：实战里真正卡住的几类
+
+## 16. 草稿存成「未命名草稿」，但 DOM 回读是对的（假通过）
+
+**症状**：脚本打印的表单值 `num='150' title='造谣'` 完全正确，存出来却是「未命名草稿」。
+
+**原因**：React 17+ 的 `_valueTracker` 缓存了旧值。只做「原生 setter + input 事件」时，
+tracker 认为值没变，**直接跳过 onChange**，React state 里始终是空。
+DOM 的 `e.value` 被你改成功了，所以回读校验会骗你说没问题。
+
+**处理**（`fanqie_upload_cdp.py:set_input()` 已修）：
+
+```js
+const tr = e._valueTracker; if (tr) tr.setValue('');   // 必须
+e.focus();
+s.call(e, value);
+e.dispatchEvent(new Event('input',  {bubbles:true}));
+e.dispatchEvent(new Event('change', {bubbles:true}));
+e.dispatchEvent(new Event('blur',   {bubbles:true}));  // 部分组件不派发 blur 不提交
+```
+
+**已经存坏的**：新建页改不动，但**已有的草稿编辑页改得动**（差异在页面类型）：
+
+```bash
+python scripts/verify_draft.py --book-id <bookId> --num 150 --fix-title "造谣"
+```
+
+## 17. 草稿箱「字数」列和本地对不上 / 存完回读「未见本章」
+
+两个独立问题，常一起出现：
+
+1. **字数列不可信**：实测 148-151 比本地净字多 256/592/343/253，而 143-147 完全相等；
+   也有提交后长时间不刷新的。**不能拿它判断正文好坏。**
+2. **只读了第 1 页**：草稿箱每页 15 条，超过 15 篇后新章在第 2 页，
+   `draft_list()` 只扫当前页就会判「不存在」→ 重复上传，或存完回读误报失败。
+
+**处理**：用 `verify_draft.py` 进编辑页比 段/净字/首末段；`draft_list()` / `chapter_states()`
+已改为翻完所有页。
+
+## 18. 待发布（已排定时）章：没有「存草稿」按钮
+
+**症状**：`_rebody` / `_fix_draft` 类脚本停在「找不到存草稿」或「p=2 段数不足」，
+页面顶部却显示「已保存」「正文字数 0」。
+
+**原因**：`publish/{cid}` 编辑页对「待发布」章**不渲染「存草稿」**，只有「下一步」。
+这不是脚本写坏了，平台就是不让改已排期的正文。
+
+**处理**：① 后台人工改；② 先取消定时 → 回落草稿态 → 重灌 → 重新设定时。
+`fanqie_upload_cdp.py` 已加状态预检，会直接跳过并打印原因。
+
+## 19. 版本冲突弹层吃掉焦点 → 正文只进 2 段
+
+**症状**：inject 打印 `p=2 字=28`，重试三次都一样。
+
+**原因**：编辑页有「继续编辑 / 放弃」的版本冲突弹层，焦点在弹层上。
+
+**处理**：先 `click_text('继续编辑')` 再 inject。`verify_draft.open_editor()` 已内置。
+若该章已排期，即使灌进去也存不下（见 18），别浪费时间重试。
+
+## 20. Chrome 启动即退出 `exit=21`
+
+**不是 profile 被锁**：先确认没有残留进程与锁文件。
+
+```bash
+netstat -ano | grep :9222
+ls .fanqie-profile/Singleton*      # 不该有
+```
+
+排除后**等 8-10 秒原样重跑**即可成功。`launch()` 已内置 3 次重试，仍失败就属于这一类。
+
+## 21. Chrome 起不来，但 `--dry-run` 一切正常
+
+`--dry-run` 在启动浏览器**之前**就返回了（只解析文件），所以它绿不代表能连后台。
+真跑失败时先看是不是登录态 / 端口 / 进程问题，别怀疑解析。
+
+## 22. 改了本地稿，后台草稿还是旧的
+
+草稿箱是**独立副本**，改本地 txt 不会同步。必须重新灌一次：
+
+```bash
+python scripts/fanqie_upload_cdp.py --book-id X --from N --to N --dir "03-发布版" --force
+python scripts/verify_draft.py --book-id X --num N --dir "03-发布版"
+```
+
+`--force` 会**新建一篇同章号草稿**（不是覆盖原草稿），跑完要回草稿箱删掉旧的那篇。
+改动未发布章节更稳的做法是走编辑页重灌：
+
+```bash
+python scripts/verify_draft.py --book-id X --num N --dir "03-发布版" --rebody
+python scripts/verify_draft.py --book-id X --num N --dir "03-发布版"
+```
+
+`--rebody` 只在**草稿态**可用；待发布章会被平台拦住（见第 18 条）。
+批量重灌建议一次一个进程处理多章（`--range`），别逐章反复起 Chrome。
+
+## 23. 用 `?enter_from=newdraft` 打开已有草稿 → 平台多出一篇新草稿
+
+**症状**：只想读/改第 N 章的草稿，结果草稿箱里多了一篇别章的稿子（内容还完整）。
+
+**原因**：`newdraft` 是「**新建草稿**」入口，不是编辑入口。它会新建一篇草稿，
+并把 profile 里自动保存（IndexedDB/localStorage）的旧内容恢复出来。
+2026-12 实测：用它打开第 197 章的 cid，多出「第198章 名单」草稿（3003 字，与本地一致）。
+
+**处理**：编辑已有草稿只用行内自带链接
+`/main/writer/{bookId}/publish/{cid}/?enter_from=modifydraft`。
+`verify_draft.py` 已改为优先取行内 href；`EDIT` 常量也改成 `modifydraft` 兜底。
+
+**已经多出来的草稿**：先在后台核对内容，确认是副本再删；不要脚本盲删。
+
+## 24. 验稿读到「段数少一半 / 首段对不上 / 章号框为空」
+
+**症状**：刚打开编辑页就比，平台段数只有本地一半，首段完全不是本地那句，章号/标题是空。
+再等十几秒重读又全对。
+
+**原因**：SPA 过渡态。打开编辑页会先渲染上一篇的 DOM 或自动保存稿，
+`ProseMirror` 一出现就求值，读到的是半成品。固定 sleep 不可靠。
+
+**处理**：等「**首段与本地一致 + 字符数连续两次相同**」再读。
+`verify_draft.wait_for_chapter()` 已实现，超时会明确提示
+「编辑页没有渲染出本地第 N 章的首段」。
+
+## 25. `check_status` 只看到 2 章 / 分页点不到
+
+**症状**：明明有 197 章，只统计到 2 条；或页码在 DOM 里但点了没反应。
+
+**原因**：
+1. **章节管理页始终带卷筛选**，默认停在「第四卷：合伙人」，就只显示该卷的 2 章；
+   下拉里**没有「全部」选项**，只能逐卷切。
+2. 分页器在首屏之外（y≈1340，窗口高 1000），`Input.dispatchMouseEvent` 按坐标点击会落空。
+
+**处理**：遍历所有卷（`.byte-select-option` 逐项切换），点页码前先
+`scrollIntoView({block:'center'})`。`chapter_states()` / `table_pages()` 已实现。
+
+## 26. 想删掉多余草稿，但找不到删除按钮
+
+**症状**：草稿箱表头有「操作」列，肉眼看不到可点的删除入口。
+
+**原因**：删除是**无文字图标**，藏在操作列里：
+`<span class="icon-delete tomato-delete"></span>`，同一格里还有编辑图标
+（`<a class="link" href="...?enter_from=modifydraft">` 包着 `icon-edit`）。
+`innerText` 读出来是空串，所以按文字找按钮永远找不到。
+
+**处理**：按坐标点 `.icon-delete`。确认弹窗是 `.global-confirm-modal`，
+标题「确定删除该草稿内容？」，正文「删除后该草稿不可恢复」，按钮「取消 / 删除」
+（危险按钮 `arco-btn-primary`，文本就是「删除」）。
+
+**已经封装**：`delete_draft.py`（默认 dry-run，须 `--yes`）。
+
+```bash
+python scripts/delete_draft.py --num 198,199 --dry-run
+python scripts/delete_draft.py --num 198,199 --yes
+```
+
+**注意**：删完该章号在后台就空了（既无草稿也无发布记录），要按正常流程重新上传。
+2026-12-03 实测：删 3 篇（198/199/未命名），草稿箱 20 → 17，逐篇回读确认，无其他章受影响。

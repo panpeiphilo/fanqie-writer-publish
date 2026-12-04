@@ -51,10 +51,10 @@ python scripts/fanqie_config.py     # 自检：生效值 + 来源 + profile 是�
 
 ```
 配置文件   : D:\Data\WorkBuddy\fanqie-writer-publish\config.json
-profile   : D:/Data/WorkBuddy/.fanqie-profile        [config.json]
-book_id   : 7682830798759676952                      [config.json]
+profile   : ~/.fanqie-profile        [config.json]
+book_id   : <bookId>                      [config.json]
 chrome    : C:\Program Files\...\chrome.exe  (自动探测) [默认]
-✅ profile 可用：D:/Data/WorkBuddy/.fanqie-profile
+✅ profile 可用：~/.fanqie-profile
 ```
 
 取值优先级：**命令行参数 > 环境变量 > `config.json` > 自动发现 > 内置默认**。
@@ -66,7 +66,7 @@ chrome    : C:\Program Files\...\chrome.exe  (自动探测) [默认]
 ```bash
 export FANQIE_PROFILE="$HOME/.fanqie-profile"
 export CHROME_PATH="/path/to/chrome"          # Windows Git Bash 同理
-export FANQIE_BOOK_ID="7682830798759676952"
+export FANQIE_BOOK_ID="<bookId>"
 ```
 
 > 旧版脚本 `fanqie_upload.py` 需要 `npm install -g agent-browser`。它在一部分
@@ -80,7 +80,7 @@ export FANQIE_BOOK_ID="7682830798759676952"
 python scripts/fanqie_upload_cdp.py --from 148 --to 148 --dir ./chapters --headed
 
 # 1. 体检：后台停在第几章、有没有已排的定时、分了几卷
-python scripts/check_status.py --book-id 7682830798759676952 --last 15
+python scripts/check_status.py --book-id <bookId> --last 15
 python scripts/fanqie_volume.py --list
 
 # 2. 建卷（只给卷名，前缀「第N卷：」由后台自动编号）
@@ -93,17 +93,25 @@ python scripts/fanqie_upload_cdp.py --from 148 --to 152 --dir ./chapters --dry-r
 python scripts/fanqie_upload_cdp.py --from 148 --to 149 --dir ./chapters \
     --volume "第三卷：中层管理" --interval 45
 
-# 5. 放量
+# 5. 验稿：进编辑页比 段/净字/首末段（别信草稿箱列表的字数）
+python scripts/verify_draft.py --book-id <bookId> --range 148-149 --dir ./chapters
+
+# 6. 放量
 python scripts/fanqie_upload_cdp.py --from 150 --to 165 --dir ./chapters \
     --volume "第三卷：中层管理" --interval 60
 ```
 
 上面省了 `--book-id`，因为配置里已经写好了。没配的话照旧加
-`--book-id 7682830798759676952`（章节管理页 URL 里那串数字）。
+`--book-id <bookId>`（章节管理页 URL 里那串数字）。
+
+> **验稿为什么必须单独一步**：草稿箱列表那列「字数」不可信（平台口径差异、还会延迟刷新），
+> `verify_draft.py` 会打开编辑页实读正文，比对段数 / 净字 / 首末段，全过才退 0。
+> 另外它能补「未命名草稿」的章号标题（`--fix-title`），也能在改了本地稿后重灌草稿（`--rebody`）。
 
 ## 章节文件格式
 
-单章文件（`--dir`），文件名 `第148章_标题.txt`，首行是章名，其后每行一个自然段：
+单章文件（`--dir`），文件名 `第148章_标题.txt`（或 `第148章-标题.txt`），
+首行是章名，其后每行一个自然段：
 
 ```
 第148章 幕末·双邀
@@ -161,7 +169,8 @@ e.dispatchEvent(new Event('change', {bubbles: true}));
 
 - **平台改版会失效**。class 名是编译生成的，但表结构和按钮文案相对稳定，脚本尽量依赖后者。
 - **需要手动登录一次**。番茄没有可用的长期 token 方案，扫码有效期约 2 分钟。
-- **不处理定时发布**。这是刻意的：发布不可撤销，且直接决定全勤/星火的时间点。
+- **不处理定时发布，也不代点「确认发布」**。这是刻意的：发布不可撤销，且直接决定全勤/星火的时间点。
+  改已发布章节的技术路径记在 `references/modify-published.md`，但不提供脚本。
 - **不生成正文**。只做「本地 txt → 后台编辑器」的搬运。
 - **不能跨进程保持浏览器会话**。Chrome 随脚本退出而结束，批量上传要在同一条命令里跑完。
 
@@ -178,14 +187,17 @@ fanqie-writer-publish/
 ├── scripts/
 │   ├── fanqie_config.py           # 配置读取（profile / bookId / chrome / 端口）+ 自检
 │   ├── cdp_client.py              # 零依赖 CDP 客户端（起 Chrome / 连标签页 / 派发真实事件）
-│   ├── fanqie_upload_cdp.py       # 主流程（纯 CDP 通道）
+│   ├── fanqie_upload_cdp.py       # 主流程（纯 CDP 通道；含分页与状态预检）
+│   ├── verify_draft.py            # 验稿 / 补未命名草稿 / 重灌草稿正文
+│   ├── delete_draft.py            # 删草稿（默认 dry-run，须 --yes）
 │   ├── fanqie_volume.py           # 分卷：查 / 建 / 改归属
-│   ├── fanqie_upload.py           # 旧版（依赖 agent-browser）
-│   └── check_status.py            # 状态核对
+│   ├── fanqie_upload.py           # 旧版（依赖 agent-browser，多数机器不可用）
+│   └── check_status.py            # 状态核对（纯 CDP，翻完所有页）
 └── references/
     ├── backend-dom.md             # 后台 DOM 结构、选择器、分卷弹窗、注入方法
     ├── risk-control.md            # 平台规则、发文额度、节流依据
-    └── troubleshooting.md         # 15 类故障排查
+    ├── modify-published.md        # 改已发布章节的五段式流程（文档，不自动化）
+    └── troubleshooting.md         # 26 类故障排查
 ```
 
 ## License
